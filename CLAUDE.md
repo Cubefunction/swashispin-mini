@@ -12,7 +12,7 @@ All simulation commands run from the `rtl/` directory:
 
 ```bash
 # Compile testbenches (VCS)
-make simulator2          # Main processor testbench
+make simulator          # Main processor testbench
 make dc_tb               # Single DC channel testbench
 make serial_sequencer_tb # Instruction sequencer testbench
 make uart_regs_tb        # UART register interface testbench
@@ -81,7 +81,7 @@ Edge detectors (`rtl/lib/edge_detector.sv`) convert level-based register strobes
 ### Simulation Infrastructure
 
 - Testbenches: `rtl/tb/` — per-module behavioral tests
-- Top-level sim model: `rtl/sim/simulator2.sv`
+- Top-level sim model: `rtl/sim/simulator.sv`
 - Waveforms in FSDB format (`inter.fsdb`, `run.fsdb`), viewed in Verdi
 - Behavioral models for AD4080 ADC and AD9833 signal generator live in `rtl/sim/`
 

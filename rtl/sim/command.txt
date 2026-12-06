@@ -1,2 +1,2 @@
-verdi -apex -dbdir simulator.daidir -play wv.tcl &
-./simulator -gui=apex -do wv.tcl &
+make simulator
+./simulator -gui=apex -do sim/wv.tcl &

@@ -14,6 +14,7 @@ Assembly syntax (unchanged from C assembler):
     .repeat <count>      ; outer sequence iteration count
     swp v1=<V> v2=<V> n=<steps> dt=<time> (<opts>)
     lvl v=<V> t=<time> (<opts>)
+    idl t=<time> (<opts>)
     set <reg> <hex> (<opts>)
     get <reg> (<opts>)
     nop (<opts>)
@@ -36,8 +37,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 # ── Hardware constants ───────────────────────────────────────────────────────
-VMIN           = -10.0
-VMAX           =  10.0
+VMIN           = -9.96
+VMAX           =  9.96
 DAC_BITS       = 20
 DELTA_BITS     = 16
 CYCLE_BITS     = 18
@@ -54,7 +55,7 @@ MAX_CTRL       = (1 << CTRL_BITS) - 1
 MAX_REPEAT     = (1 << REPEAT_BITS) - 1
 DC_CHANNELS    = 24
 DC_DEPTH       = 512  # max instructions per channel
-SIM_BIT_NS     = 1085              # localparam bit_duration in simulator2.sv
+SIM_BIT_NS     = 1085              # localparam bit_duration in simulator.sv
 SIM_FRAME_NS   = 10 * SIM_BIT_NS  # start + 8 data + stop bits per UART byte
 
 # ── Global register map ──────────────────────────────────────────────────────
@@ -250,13 +251,16 @@ def _delta_signed(delta: int) -> int:
     return delta if delta < 0x8000 else delta - 0x10000
 
 
-def _opts_str(insn: DcInsn, include_ldc: bool = False, include_vplus: bool = False) -> str:
+def _opts_str(insn: DcInsn, include_ldc: bool = False, include_vplus: bool = False,
+              include_tplus: bool = False) -> str:
     """Build the options string (without outer parens)."""
     flags = []
     if include_vplus and insn.modify:
         # delta holds volt_to_signed(vplus, 20) truncated to 16 bits; recover via sign-extension
         vplus = code_to_volt(_delta_signed(insn.delta), bits=20)
         flags.append(f"v+{vplus:.4f}")
+    if include_tplus and insn.delta:
+        flags.append(f"t+{_format_time(insn.delta * NS_PER_CYCLE)}")
     if include_ldc and insn.strb_ldac:
         flags.append("ldc")
     if insn.arm:
@@ -272,6 +276,10 @@ def format_insn(insn: DcInsn) -> str:
     """Reconstruct assembly source line from a decoded instruction."""
 
     if insn.idle:
+        if insn.hold_cycles:
+            t_str = _format_time(insn.hold_cycles * NS_PER_CYCLE)
+            opts = _opts_str(insn, include_ldc=True, include_tplus=True)
+            return f"idl t={t_str} ({opts})" if opts else f"idl t={t_str}"
         opts = _opts_str(insn, include_ldc=True, include_vplus=True)
         return f"nop ({opts})" if opts else "nop"
 
@@ -315,7 +323,8 @@ def format_insn(insn: DcInsn) -> str:
 # ── Option parsing ───────────────────────────────────────────────────────────
 
 def parse_opts(paren: str) -> dict:
-    opts = {'arm': 0, 'rd': 0, 'ldc': 0, 'has_vplus': 0, 'vplus': 0.0, 'mk': 0, 'srm': 0}
+    opts = {'arm': 0, 'rd': 0, 'ldc': 0, 'has_vplus': 0, 'vplus': 0.0,
+            'mk': 0, 'srm': 0, 'has_tplus': 0, 'tplus_ns': 0}
     for tok in paren.split():
         if tok == 'arm':
             opts['arm'] = 1
@@ -330,6 +339,9 @@ def parse_opts(paren: str) -> dict:
         elif tok.startswith('v+'):
             opts['has_vplus'] = 1
             opts['vplus'] = float(tok[2:])
+        elif tok.startswith('t+'):
+            opts['has_tplus'] = 1
+            opts['tplus_ns'] = parse_time(tok[2:])
         else:
             raise ValueError(f"Unknown option: {tok!r}")
     return opts
@@ -337,7 +349,10 @@ def parse_opts(paren: str) -> dict:
 
 def get_opts(line: str) -> dict:
     m = re.search(r'\(([^)]*)\)', line)
-    return parse_opts(m.group(1)) if m else {'arm': 0, 'rd': 0, 'ldc': 0, 'has_vplus': 0, 'vplus': 0.0, 'mk': 0, 'srm': 0}
+    return parse_opts(m.group(1)) if m else {
+        'arm': 0, 'rd': 0, 'ldc': 0, 'has_vplus': 0, 'vplus': 0.0,
+        'mk': 0, 'srm': 0, 'has_tplus': 0, 'tplus_ns': 0,
+    }
 
 
 # ── Instruction parsers ──────────────────────────────────────────────────────
@@ -474,6 +489,30 @@ def parse_nop(line: str) -> DcInsn:
     )
 
 
+def parse_idl(line: str) -> DcInsn:
+    m = re.match(r'\s*idl\s+t=([^\s(]+)', line)
+    if not m:
+        raise ValueError(f"Bad idl: {line!r}")
+    t = parse_time(m[1])
+    opts = get_opts(line)
+    t_plus_cycles = 0
+    if opts['has_tplus']:
+        t_plus_cycles = max(0, round(opts['tplus_ns'] / NS_PER_CYCLE))
+        if t_plus_cycles > 0xFFFF:
+            raise ValueError(
+                f"idl t+ {opts['tplus_ns']}ns ({t_plus_cycles} cycles) exceeds 16-bit delta field max 65535")
+    return DcInsn(
+        delta       = t_plus_cycles & 0xFFFF,
+        hold_cycles = time_to_cycles(t),
+        strb_ldac   = opts['ldc'],
+        arm         = opts['arm'],
+        sticky_arm  = opts['srm'],
+        marker      = opts['mk'],
+        modify      = 1 if opts['has_tplus'] else 0,
+        idle        = 1,
+    )
+
+
 def parse_ful(line: str) -> DcInsn:
     m = re.match(r'\s*ful\s+its=(\d+)\s+din=([0-9a-fA-F]+)\s+cyc=(\d+)', line)
     if not m:
@@ -509,7 +548,7 @@ def parse_ful(line: str) -> DcInsn:
 
 
 INSN_PARSERS = {
-    'swp': parse_swp, 'lvl': parse_lvl, 'set': parse_set,
+    'swp': parse_swp, 'lvl': parse_lvl, 'idl': parse_idl, 'set': parse_set,
     'get': parse_get, 'nop': parse_nop, 'ful': parse_ful,
 }
 
@@ -855,13 +894,21 @@ def send_via_serial(programs: list[DcProgram], launch: Optional[Launch],
             ser.flush()
 
 
+def _parse_trig_time(tok: str) -> int:
+    """'4ms' / '100us' / '250' (bare number = ns) → ns."""
+    tok = tok.strip()
+    return int(tok) if tok.isdigit() else parse_time(tok)
+
+
 def send_via_sim(programs: list[DcProgram], launch: Optional[Launch],
                  sock_path: str = '/tmp/tb_cmd.sock', extra_ns: int = 1000,
-                 clear: bool = False, verbose: bool = False) -> None:
+                 clear: bool = False, verbose: bool = False,
+                 trig_times: Optional[list[int]] = None, trig_width: int = 100,
+                 trig_level: Optional[int] = None, run_ns: Optional[int] = None) -> None:
     """
     Send register writes to the RTL simulator via Unix domain socket.
 
-    The simulator (simulator2.sv) reads lines from the socket:
+    The simulator (simulator.sv) reads lines from the socket:
       '0xHH\\n'   — transmit one UART byte through pc_tsmt
       'run <ns>\\n' — advance simulation by <ns> nanoseconds
     """
@@ -910,7 +957,19 @@ def send_via_sim(programs: list[DcProgram], launch: Optional[Launch],
         for reg, data in launch_ops(launch):
             send_reg(reg, data)
 
-    run_ns = estimate_ns(programs) + extra_ns
+    # triggers are scheduled relative to the sim time after loading
+    if trig_level is not None:
+        print(f"trig level {trig_level}")
+        fp.write(f"trig level {trig_level}\n")
+    if trig_times:
+        print(f"trig {' '.join(str(t) for t in trig_times)} w={trig_width} (ns from now)")
+        fp.write(f"trig {' '.join(str(t) for t in trig_times)} w={trig_width}\n")
+
+    if run_ns is None:
+        run_ns = estimate_ns(programs) + extra_ns
+        if trig_times:
+            # last trigger, then (at most) the whole program again
+            run_ns = max(run_ns, max(trig_times) + trig_width + estimate_ns(programs) + extra_ns)
     print(f"run {run_ns} ns")
     fp.write(f"run {run_ns}\n")
 
@@ -1007,6 +1066,54 @@ def read_launch_via_serial(port: str, baud: int = 921600,
     print(f"  empty chs : {empty_chs if empty_chs else 'none'}")
     if not_armed:
         print(f"  in-mask not armed: {not_armed}")
+
+
+def drain_via_serial(port: str, baud: int = 921600, max_launches: int = 2048,
+                     verbose: bool = False) -> None:
+    """Release channels stuck armed after the launch count ran out.
+
+    A core waiting at an arm/srm instruction only leaves that state on a launch
+    start pulse (halt does not clear it). Repeatedly load the launch controller
+    with mask = currently armed channels, free-running, iters = 1, until no
+    channel is armed and all channels are empty. NOTE: the stuck programs run to completion, so their
+    outputs will move.
+    """
+    import time
+    with _open_serial(port, baud, timeout=2) as ser:
+        def rd(ro: int) -> int:
+            ser.write(bytes([0x80 | (WRITE_REGS + ro)]))
+            d = ser.read(4)
+            if len(d) != 4:
+                sys.exit(f"Read timeout: got {len(d)}/4 bytes")
+            return int.from_bytes(d, 'big')
+
+        def wr(reg: int, data: int) -> None:
+            if verbose:
+                print(f"  WRITE {_REG_NAMES.get(reg, f'reg{reg}')}[{reg}] = 0x{data:08X}")
+            ser.write(reg_bytes(reg, data))
+
+        n = 0
+        while True:
+            full = (1 << DC_CHANNELS) - 1
+            armed = rd(RO_ARMED_REG) & full
+            empty = rd(RO_EMPTY_REG) & full   # bit order reversed vs armed; all-ones either way
+            if not armed:
+                if empty == full:
+                    break
+                time.sleep(0.01)              # program still running between arms
+                continue
+            if n >= max_launches:
+                sys.exit(f"still armed (0x{armed:06X}) after {n} launches; giving up")
+            launch = Launch()
+            launch.dc_chmask, launch.use_trigger, launch.iters = armed, 0, 1
+            for reg, data in launch_ops(launch):
+                wr(reg, data)
+            ser.flush()
+            n += 1
+            if verbose or n == 1 or n % 100 == 0:
+                print(f"launch {n}: mask=0x{armed:06X}")
+            time.sleep(0.01)
+    print(f"drained after {n} launch(es); no channel armed, all empty")
 
 
 def read_via_sim(channel: int, sock_path: str = '/tmp/tb_cmd.sock',
@@ -1190,9 +1297,26 @@ def main() -> None:
                     help="Read state: dc<N> for a DC channel, 'launch' for the launch controller (uses -x port if given, else simulator socket)")
     ap.add_argument('-c', action='store_true',
                     help='Send clear strobe to launch controller (before loading, if -f given)')
+    ap.add_argument('-t', '--trig', metavar='TIMES',
+                    help="Simulator only (-s): schedule trigger pulses at these times after loading, "
+                         "e.g. -t '0 4ms 8ms' (bare numbers = ns)")
+    ap.add_argument('--trig-width', default='100ns', metavar='T',
+                    help='Trigger pulse width for -t (default 100ns)')
+    ap.add_argument('--trig-level', type=int, choices=[0, 1], metavar='0|1',
+                    help='Simulator only (-s): hold the trigger at a static level')
+    ap.add_argument('--run', metavar='T',
+                    help='Simulator only (-s): override how long to run after loading (e.g. 20ms)')
+    ap.add_argument('-d', action='store_true',
+                    help='Drain: launch (free-running, iters=1) until no channel is armed (needs -x)')
     ap.add_argument('-v', action='store_true',
                     help='Verbose: print all UART register reads and writes')
     args = ap.parse_args()
+
+    if args.d:
+        if not args.x:
+            sys.exit("-d needs -x PORT")
+        drain_via_serial(args.x, args.baud, verbose=args.v)
+        return
 
     if args.r:
         if args.r == 'launch':
@@ -1212,7 +1336,10 @@ def main() -> None:
                              verbose=args.v)
         return
 
-    if not args.f and not args.c:
+    sim_only = args.trig or args.trig_level is not None or args.run
+    if sim_only and not args.s:
+        sys.exit("-t / --trig-level / --run need -s (simulator)")
+    if not args.f and not args.c and not sim_only:
         ap.print_help()
         sys.exit(1)
 
@@ -1246,7 +1373,15 @@ def main() -> None:
         send_via_serial(programs, launch, args.x, args.baud, clear=args.c, verbose=args.v)
 
     if args.s:
-        send_via_sim(programs, launch, sock_path=args.s, clear=args.c, verbose=args.v)
+        try:
+            trig_times = [_parse_trig_time(t) for t in args.trig.replace(',', ' ').split()] if args.trig else None
+            trig_width = _parse_trig_time(args.trig_width)
+            run_ns = _parse_trig_time(args.run) if args.run else None
+        except ValueError as e:
+            sys.exit(f"bad time: {e}")
+        send_via_sim(programs, launch, sock_path=args.s, clear=args.c, verbose=args.v,
+                     trig_times=trig_times, trig_width=trig_width,
+                     trig_level=args.trig_level, run_ns=run_ns)
 
 
 if __name__ == '__main__':

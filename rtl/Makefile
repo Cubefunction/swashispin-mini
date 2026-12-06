@@ -32,11 +32,11 @@ SRC_PROC := $(SRC_DC) $(SRC_UART) \
 
 # ── targets ──────────────────────────────────────────────────────────────────
 
-.PHONY: all simulator2 dc_tb serial_sequencer_tb uart_regs_tb run gui clean list
+.PHONY: all simulator dc_tb serial_sequencer_tb uart_regs_tb run gui clean list
 
-all: simulator2
+all: simulator
 
-simulator2: sim/simulator2.sv sim/cmd_dpi.c $(SRC_PROC) lib/ad5791.sv
+simulator: sim/simulator.sv sim/cmd_dpi.c $(SRC_PROC) lib/ad5791.sv
 	$(SIM) $(VCS_FLAGS) $^ -o $@
 
 dc_tb: tb/dc_tb.sv $(SRC_DC) lib/ad5791.sv
@@ -51,7 +51,7 @@ uart_regs_tb: tb/uart_regs_tb.sv src/uart_regs.sv $(SRC_UART)
 
 # ── simulation ───────────────────────────────────────────────────────────────
 
-TARGET ?= simulator2
+TARGET ?= simulator
 
 run:
 	./$(TARGET)
@@ -62,12 +62,12 @@ gui:
 # ── housekeeping ─────────────────────────────────────────────────────────────
 
 list:
-	@echo "Targets:  simulator2  dc_tb  serial_sequencer_tb  uart_regs_tb"
+	@echo "Targets:  simulator  dc_tb  serial_sequencer_tb  uart_regs_tb"
 	@echo "Sources:"
 	@ls -1 src/*.sv lib/*.sv sim/*.sv tb/*.sv 2>/dev/null | sed 's/^/  /'
 
 clean:
-	rm -rf simulator2 simulator2.daidir \
+	rm -rf simulator simulator.daidir \
 	       dc_tb dc_tb.daidir \
 	       serial_sequencer_tb serial_sequencer_tb.daidir \
 	       uart_regs_tb uart_regs_tb.daidir \

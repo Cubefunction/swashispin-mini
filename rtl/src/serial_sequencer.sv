@@ -200,11 +200,6 @@ module serial_sequencer
         .i_din_a(w_imem_wr_data),
         .o_dout_a(),
 
-        // .i_clk_b(i_clk),
-        // .i_wr_b(1'b0),
-        // .i_addr_b(i.r_pc),
-        // .i_din_b(),
-        // .o_dout_b(o.w_insn)
         .i_clk_b(i_clk),
         .i_wr_b(1'b0),
         .i_addr_b(w_imem_rd_addr),
@@ -241,7 +236,7 @@ module serial_sequencer
     ******************/
 
     always_comb begin
-        if (!p.r_active) begin
+        if (!i.r_pc_valid) begin
             w_imem_wr = w_ist_wr;
             w_imem_wr_addr = w_ildst_addr;
             w_imem_wr_data = w_ist;

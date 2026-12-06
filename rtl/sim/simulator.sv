@@ -1,37 +1,33 @@
 `default_nettype none
 `timescale 1ns / 1ps
 `include "include/dc.svh"
-`include "include/rf.svh"
+`include "include/launch.svh"
 
 import "DPI-C" function int cmd_open(input string path);
 import "DPI-C" function int cmd_accept_poll(input int timeout_ms);
 import "DPI-C" function int cmd_getline(output byte unsigned line_buf[]);
+import "DPI-C" function int cmd_send_line(input string s);
 
 module simulator;
 
-    // define number of dc/rf/li channels
+    // define number of dc/li channels
     localparam NUM_DC_CHANNEL=24;
-    localparam NUM_RF_CHANNEL=6;
-    localparam NUM_LI_CHANNEL=1;
+    localparam NUM_MARKER_CHANNEL=3;
+
+    localparam WRITE_REGS=DC_SEQ_REGS+DC_CTRL_REGS+LCH_CTRL_REGS+NUM_MARKER_CHANNEL;
+    localparam READ_REGS=DC_REG_PER_INSN+2+NUM_DC_CHANNEL*2+1;
+
+    /********************
+    * signal declaration
+    ********************/
 
     // clocks and reset
-    logic w_clk, w_rf_dac_clk, w_rst;
+    logic w_clk, w_rst;
 
-    // dc axi bus
-    logic [0:NUM_DC_CHANNEL-1] w_dc_awvalid_bus;
-    logic [0:NUM_DC_CHANNEL-1] w_dc_awready_bus;
-    logic [0:NUM_DC_CHANNEL-1][$clog2(DC_TOTAL_REGS*4)-1:0] w_dc_awaddr_bus;
-
-    logic [0:NUM_DC_CHANNEL-1] w_dc_wvalid_bus;
-    logic [0:NUM_DC_CHANNEL-1] w_dc_wready_bus;
-    logic [0:NUM_DC_CHANNEL-1][31:0] w_dc_wdata_bus;
-    logic [0:NUM_DC_CHANNEL-1][3:0] w_dc_wstrb_bus;
-
-    logic [0:NUM_DC_CHANNEL-1] w_dc_bvalid_bus;
-    logic [0:NUM_DC_CHANNEL-1] w_dc_bready_bus;
-    logic [0:NUM_DC_CHANNEL-1][1:0] w_dc_bresp_bus;
-
-    logic [0:NUM_DC_CHANNEL-1][0:DC_TOTAL_REGS-1][31:0] w_dc_regs;
+    // data transmit
+    logic w_rx, w_tx;
+    logic [0:WRITE_REGS-1][31:0] w_exe_regs;
+    logic [0:READ_REGS-1][31:0] w_ro_regs;
 
     // dc spi bus
     logic [0:NUM_DC_CHANNEL-1] w_dc_sclk_bus;
@@ -40,65 +36,73 @@ module simulator;
     logic [0:NUM_DC_CHANNEL-1] w_dc_cs_n_bus;
     logic [0:NUM_DC_CHANNEL-1] w_dc_ldac_n_bus;
 
-    // dc armed/start bus
-    logic [NUM_DC_CHANNEL-1:0] w_dc_armed_bus;
-    logic [NUM_DC_CHANNEL-1:0] w_dc_start_bus;
     logic [0:NUM_DC_CHANNEL-1] w_dc_empty_bus;
 
-    // voltage output
+    // marker bus
+    logic [0:NUM_MARKER_CHANNEL-1] w_marker_bus;
+
+    // dc voltage output
     logic [DC_DAC_WIDTH-1:0] vdc_digital [NUM_DC_CHANNEL];
     real vdc [NUM_DC_CHANNEL];
 
-    // dc module instantiation
-    for (genvar i = 0; i < NUM_DC_CHANNEL; i++) begin : DC_GEN
+    // external trigger (driven by the "trig" socket command)
+    logic w_trigger = 1'b0;
 
-        dc_regs #(
-            .NUM_REGS(DC_TOTAL_REGS)
-        ) REGS (
-            .s_axi_aclk(w_clk),
-            .s_axi_aresetn(!w_rst),
+    /********************************
+    * top-level module instantiation
+    ********************************/
 
-            .s_axi_awvalid(w_dc_awvalid_bus[i]), 
-            .s_axi_awready(w_dc_awready_bus[i]),
-            .s_axi_awaddr(w_dc_awaddr_bus[i]),
+    uart_regs #(
+        .DATA_WIDTH(8),
+        .RX_FIFO_DEPTH(8),
+        .RX_FIFO_AF_DEPTH(6),
+        .RX_FIFO_AE_DEPTH(2),
+        .TX_FIFO_DEPTH(8),
+        .TX_FIFO_AF_DEPTH(6),
+        .TX_FIFO_AE_DEPTH(2),
+        .NUM_WRITE_REGS(WRITE_REGS),
+        .NUM_READ_REGS(READ_REGS)
+    ) REGS (
+        .i_clk(w_clk),
+        .i_rst(w_rst),
+        .i_rx(w_rx),
+        .o_tx(w_tx),
+        .i_dvsr(11'd6),
+        .o_regs(w_exe_regs),
+        .i_regs(w_ro_regs)
+    );
 
-            .s_axi_wvalid(w_dc_wvalid_bus[i]),
-            .s_axi_wready(w_dc_wready_bus[i]),
-            .s_axi_wdata(w_dc_wdata_bus[i]),
-            .s_axi_wstrb(w_dc_wstrb_bus[i]),
 
-            .s_axi_bvalid(w_dc_bvalid_bus[i]),
-            .s_axi_bready(w_dc_bready_bus[i]),
-            .s_axi_bresp(w_dc_bresp_bus[i]),
+    processor #(
+        .NUM_DC_CHANNEL(NUM_DC_CHANNEL)
+    ) PROCESSOR (
+        .i_clk(w_clk),
+        .i_rst(w_rst),
 
-            // leave read ports unconencted
-            .s_axi_arvalid(1'b0),
-            .s_axi_arready(),
-            .s_axi_araddr(($clog2(DC_TOTAL_REGS*4))'('h0)),
+        .i_regs(w_exe_regs),
+        .o_regs(w_ro_regs),
 
-            .s_axi_rvalid(),
-            .s_axi_rready(1'b1),
-            .s_axi_rdata(),
-            .s_axi_rresp(),
+        .o_dc_sclk_bus(w_dc_sclk_bus),
+        .o_dc_mosi_bus(w_dc_mosi_bus),
+        .i_dc_miso_bus(w_dc_miso_bus),
+        .o_dc_cs_n_bus(w_dc_cs_n_bus),
+        .o_dc_ldac_n_bus(w_dc_ldac_n_bus),
 
-            .o_regs(w_dc_regs[i])
-        );
+        .o_dc_armed_bus(),
+        .o_dc_empty_bus(w_dc_empty_bus),
+        .o_dc_eop_bus(),
 
-        dc DC (
-            .i_clk(w_clk),
-            .i_rst(w_rst),
+        .i_async_trigger(w_trigger),
 
-            .i_regs(w_dc_regs[i]),
+        .o_marker_bus(w_marker_bus)
+    );
 
-            .o_sclk(w_dc_sclk_bus[i]),
-            .o_mosi(w_dc_mosi_bus[i]),
-            .i_miso(w_dc_miso_bus[i]),
-            .o_cs_n(w_dc_cs_n_bus[i]),
-            .o_ldac_n(w_dc_ldac_n_bus[i]),
+    /*******************
+    * dac instantiation
+    ********************/
 
-            .i_start(w_dc_start_bus[i]),
-            .o_armed(w_dc_armed_bus[i])
-        );
+    // dc axil reg and dac instantiation
+    for (genvar i = 0; i < NUM_DC_CHANNEL; i++) begin : DC_IO_GEN
 
         ad5791 DAC (
             .SCLK(w_dc_sclk_bus[i]),
@@ -114,588 +118,87 @@ module simulator;
             .VOUT(vdc[i])
         );
 
-        assign w_dc_empty_bus[i] = DC.CORE.i_empty && DC.CORE.i.r_bubble &&
-            DC.CORE.s.r_spi_done && DC.CORE.h.r_cycles_left == 'd0;
-
     end
 
-    // rf axi bus
-    logic [0:NUM_RF_CHANNEL-1] w_rf_awvalid_bus;
-    logic [0:NUM_RF_CHANNEL-1] w_rf_awready_bus;
-    logic [0:NUM_RF_CHANNEL-1][$clog2(RF_TOTAL_REGS*4)-1:0] w_rf_awaddr_bus;
+    /*****************
+    * clock and reset
+    ******************/
 
-    logic [0:NUM_RF_CHANNEL-1] w_rf_wvalid_bus;
-    logic [0:NUM_RF_CHANNEL-1] w_rf_wready_bus;
-    logic [0:NUM_RF_CHANNEL-1][31:0] w_rf_wdata_bus;
-    logic [0:NUM_RF_CHANNEL-1][3:0] w_rf_wstrb_bus;
-
-    logic [0:NUM_RF_CHANNEL-1] w_rf_bvalid_bus;
-    logic [0:NUM_RF_CHANNEL-1] w_rf_bready_bus;
-    logic [0:NUM_RF_CHANNEL-1][1:0] w_rf_bresp_bus;
-
-    logic [0:NUM_RF_CHANNEL-1][0:RF_TOTAL_REGS-1][31:0] w_rf_regs;
-
-    // rf QIx8 bus
-    logic [0:NUM_RF_CHANNEL-1][RF_DAC_WIDTH*16-1:0] w_rf_QIx8_bus;
-
-    // rf armed/start bus
-    logic [NUM_RF_CHANNEL-1:0] w_rf_armed_bus;
-    logic [NUM_RF_CHANNEL-1:0] w_rf_start_bus;
-    logic [0:NUM_RF_CHANNEL-1] w_rf_empty_bus;
-
-    // rf output
-    logic [RF_IQ_WIDTH-1:0] vrf_Q [NUM_RF_CHANNEL];
-    logic [RF_IQ_WIDTH-1:0] vrf_I [NUM_RF_CHANNEL];
-    real vrf [NUM_RF_CHANNEL];
-
-    // rf module instantiation
-    for (genvar i = 0; i < NUM_RF_CHANNEL; i++) begin : RF_GEN
-
-        rf_regs #(
-            .NUM_REGS(RF_TOTAL_REGS)
-        ) REGS (
-            .s_axi_aclk(w_clk),
-            .s_axi_aresetn(!w_rst),
-
-            .s_axi_awvalid(w_rf_awvalid_bus[i]), 
-            .s_axi_awready(w_rf_awready_bus[i]),
-            .s_axi_awaddr(w_rf_awaddr_bus[i]),
-
-            .s_axi_wvalid(w_rf_wvalid_bus[i]),
-            .s_axi_wready(w_rf_wready_bus[i]),
-            .s_axi_wdata(w_rf_wdata_bus[i]),
-            .s_axi_wstrb(w_rf_wstrb_bus[i]),
-
-            .s_axi_bvalid(w_rf_bvalid_bus[i]),
-            .s_axi_bready(w_rf_bready_bus[i]),
-            .s_axi_bresp(w_rf_bresp_bus[i]),
-
-            // leave read ports unconencted
-            .s_axi_arvalid(1'b0),
-            .s_axi_arready(),
-            .s_axi_araddr(($clog2(RF_TOTAL_REGS*4))'('h0)),
-
-            .s_axi_rvalid(),
-            .s_axi_rready(1'b1),
-            .s_axi_rdata(),
-            .s_axi_rresp(),
-
-            .o_regs(w_rf_regs[i])
-        );
-
-        rf RF (
-            .i_clk(w_clk),
-            .i_rst(w_rst),
-
-            .i_regs(w_rf_regs[i]),
-
-            .o_QIx8(w_rf_QIx8_bus[i]),
-
-            .i_start(w_rf_start_bus[i]),
-            .o_armed(w_rf_armed_bus[i])
-        );
-
-        zcu216_dac DAC (
-            .i_clk(w_clk),
-            .i_dac_clk(w_rf_dac_clk),
-            .i_QIx8(w_rf_QIx8_bus[i]),
-            .o_I(vrf_I[i]),
-            .o_Q(vrf_Q[i]),
-            .o_vrf(vrf[i])
-        );
-
-        assign w_rf_empty_bus[i] = RF.CORE.i_empty && RF.CORE.p.r_samples_left == 'd0 &&
-            (&{RF.CORE.r[0].r_bubble, RF.CORE.r[1].r_bubble, RF.CORE.r[2].r_bubble, RF.CORE.r[3].r_bubble,
-               RF.CORE.r[4].r_bubble, RF.CORE.r[5].r_bubble, RF.CORE.r[6].r_bubble, RF.CORE.r[7].r_bubble});
-
-    end
-
-    // launch axi bus
-    logic w_lch_awvalid;
-    logic w_lch_awready;
-    logic [$clog2(LCH_TOTAL_REGS*4)-1:0] w_lch_awaddr;
-
-    logic w_lch_wvalid;
-    logic w_lch_wready;
-    logic [31:0] w_lch_wdata;
-    logic [3:0] w_lch_wstrb;
-
-    logic w_lch_bvalid;
-    logic w_lch_bready;
-    logic [1:0] w_lch_bresp;
-
-    logic [0:LCH_TOTAL_REGS-1][31:0] w_lch_regs;
-
-    // launch module instantiation
-    launch_regs #(
-        .NUM_REGS(LCH_TOTAL_REGS)
-    ) LCH_REGS (
-        .s_axi_aclk(w_clk),
-        .s_axi_aresetn(!w_rst),
-
-        .s_axi_awvalid(w_lch_awvalid), 
-        .s_axi_awready(w_lch_awready),
-        .s_axi_awaddr(w_lch_awaddr),
-
-        .s_axi_wvalid(w_lch_wvalid),
-        .s_axi_wready(w_lch_wready),
-        .s_axi_wdata(w_lch_wdata),
-        .s_axi_wstrb(w_lch_wstrb),
-
-        .s_axi_bvalid(w_lch_bvalid),
-        .s_axi_bready(w_lch_bready),
-        .s_axi_bresp(w_lch_bresp),
-
-        // leave read ports unconencted
-        .s_axi_arvalid(1'b0),
-        .s_axi_arready(),
-        .s_axi_araddr(($clog2(LCH_TOTAL_REGS*4))'('h0)),
-
-        .s_axi_rvalid(),
-        .s_axi_rready(1'b1),
-        .s_axi_rdata(),
-        .s_axi_rresp(),
-
-        .o_regs(w_lch_regs)
-    );
-
-    launch #(
-        .NUM_DC_CHANNEL(NUM_DC_CHANNEL),
-        .NUM_RF_CHANNEL(NUM_RF_CHANNEL),
-        .NUM_LI_CHANNEL(NUM_LI_CHANNEL)
-    ) LCH (
-        .i_clk(w_clk),
-        .i_rst(w_rst),
-
-        .i_regs(w_lch_regs),
-
-        .i_dc_armed(w_dc_armed_bus),
-        .i_rf_armed(w_rf_armed_bus),
-        .i_li_armed(NUM_LI_CHANNEL'('h0)),
-
-        .i_trigger(1'b1),
-
-        .o_dc_start(w_dc_start_bus),
-        .o_rf_start(w_rf_start_bus),
-        .o_li_start()
-    );
-
-    // axi write tasks
-
-    localparam ADDR_BITS = 12;
-
-    task automatic axil_write 
-        (input  logic i_aclk,
-
-         output logic o_awvalid,
-         input  logic i_awready,
-
-         output logic o_wvalid,
-         input  logic i_wready,
-
-         input  logic i_bvalid,
-         output logic o_bready,
-         input  logic [1:0] i_bresp);
-
-        $display("axil_write");
-
-        @(negedge i_aclk);
-        $display("negedge");
-        o_awvalid = 1'b1;
-        o_wvalid = 1'b1;
-        o_bready = 1'b0;
-
-        $display("pre fork");
-
-        fork 
-
-            begin: AWREADY
-                wait(i_awready);
-            end
-            
-            begin: WREADY
-                wait(i_wready);
-            end
-
-        join
-
-        $display("post fork");
-
-        @(negedge i_aclk);
-        o_awvalid = 1'b0;
-        o_wvalid = 1'b0;
-        o_bready = 1'b1;
-
-        wait(i_bvalid);
-        @(negedge i_aclk);
-
-        assert (i_bresp == 2'b00)
-        else $fatal(1, "Bad bresp: %0b", i_bresp);
-
-        o_bready = 1'b0;
-
-    endtask
-
-    task automatic dc_axil_write(int ch); 
-
-        $display("dc_axil_write channel%0d", ch);
-
-        @(negedge w_clk);
-
-        w_dc_awvalid_bus[ch] = 1'b1;
-        w_dc_wvalid_bus[ch] = 1'b1;
-        w_dc_bready_bus[ch] = 1'b0;
-
-        $display("pre fork");
-
-        fork 
-
-            begin: AWREADY
-                forever begin
-                    if (w_dc_awvalid_bus[ch] && w_dc_awready_bus[ch]) begin
-                        @(negedge w_clk);
-                        w_dc_awvalid_bus[ch] = 1'b0;
-                        break;
-                    end
-                    else @(negedge w_clk);
-                end
-            end
-            
-            begin: WREADY
-                forever begin
-                    if (w_dc_wvalid_bus[ch] && w_dc_wready_bus[ch]) begin
-                        @(negedge w_clk);
-                        w_dc_wvalid_bus[ch] = 1'b0;
-                        break;
-                    end
-                    else @(negedge w_clk);
-                end
-            end
-
-        join
-
-        $display("post fork");
-        w_dc_bready_bus[ch] = 1'b1;
-
-        forever begin
-            if (w_dc_bvalid_bus[ch] && w_dc_bready_bus[ch]) begin
-                @(negedge w_clk);
-                w_dc_bready_bus[ch] = 1'b0;
-                assert (w_dc_bresp_bus[ch] == 2'b00)
-                else $fatal(1, "Bad bresp: %0b", w_dc_bresp_bus[ch]);
-                break;
-            end
-            else @(negedge w_clk);
-        end
-
-    endtask
-
-    task automatic rf_axil_write(int ch); 
-
-        $display("rf_axil_write channel%0d", ch);
-
-        @(negedge w_clk);
-
-        w_rf_awvalid_bus[ch] = 1'b1;
-        w_rf_wvalid_bus[ch] = 1'b1;
-        w_rf_bready_bus[ch] = 1'b0;
-
-        $display("pre fork");
-
-        fork 
-
-            begin: AWREADY
-                forever begin
-                    if (w_rf_awvalid_bus[ch] && w_rf_awready_bus[ch]) begin
-                        @(negedge w_clk);
-                        w_rf_awvalid_bus[ch] = 1'b0;
-                        break;
-                    end
-                    else @(negedge w_clk);
-                end
-            end
-            
-            begin: WREADY
-                forever begin
-                    if (w_rf_wvalid_bus[ch] && w_rf_wready_bus[ch]) begin
-                        @(negedge w_clk);
-                        w_rf_wvalid_bus[ch] = 1'b0;
-                        break;
-                    end
-                    else @(negedge w_clk);
-                end
-            end
-
-        join
-
-        $display("post fork");
-        w_rf_bready_bus[ch] = 1'b1;
-
-        forever begin
-            if (w_rf_bvalid_bus[ch] && w_rf_bready_bus[ch]) begin
-                @(negedge w_clk);
-                w_rf_bready_bus[ch] = 1'b0;
-                assert (w_rf_bresp_bus[ch] == 2'b00)
-                else $fatal(1, "Bad bresp: %0b", w_rf_bresp_bus[ch]);
-                break;
-            end
-            else @(negedge w_clk);
-        end
-
-    endtask
-
-    task automatic lch_axil_write; 
-
-        $display("lch_axil_write");
-
-        @(negedge w_clk);
-
-        w_lch_awvalid = 1'b1;
-        w_lch_wvalid = 1'b1;
-        w_lch_bready = 1'b0;
-
-        $display("pre fork");
-
-        fork 
-
-            begin: AWREADY
-                forever begin
-                    if (w_lch_awvalid && w_lch_awready) begin
-                        @(negedge w_clk);
-                        w_lch_awvalid = 1'b0;
-                        break;
-                    end
-                    else @(negedge w_clk);
-                end
-            end
-            
-            begin: WREADY
-                forever begin
-                    if (w_lch_wvalid && w_lch_wready) begin
-                        @(negedge w_clk);
-                        w_lch_wvalid = 1'b0;
-                        break;
-                    end
-                    else @(negedge w_clk);
-                end
-            end
-
-        join
-
-        $display("post fork");
-        w_lch_bready = 1'b1;
-
-        forever begin
-            if (w_lch_bvalid && w_lch_bready) begin
-                @(negedge w_clk);
-                w_lch_bready = 1'b0;
-                assert (w_lch_bresp == 2'b00)
-                else $fatal(1, "Bad bresp: %0b", w_lch_bresp);
-                break;
-            end
-            else @(negedge w_clk);
-        end
-
-    endtask
-
-    task automatic axil_bus_write(input logic [31:0] addr, data);
-
-        int i = addr[31:ADDR_BITS];
-
-        if (0 <= i && i < NUM_DC_CHANNEL) begin
-            
-            $display("dc%0d", i);
-
-            w_dc_awaddr_bus[i] = addr[$clog2(DC_TOTAL_REGS*4)-1:0];
-            w_dc_wdata_bus[i] = data;
-            w_dc_wstrb_bus[i] = 4'hf;
-
-            dc_axil_write(i);
-
-            $display("dc%0d axil write finished", i);
-
-        end
-        else if (NUM_DC_CHANNEL <= i && i < (NUM_DC_CHANNEL + NUM_RF_CHANNEL)) begin
-
-            $display("rf%0d", i - NUM_DC_CHANNEL);
-
-            w_rf_awaddr_bus[i - NUM_DC_CHANNEL] = addr[$clog2(RF_TOTAL_REGS*4)-1:0];
-            w_rf_wdata_bus[i - NUM_DC_CHANNEL] = data;
-            w_rf_wstrb_bus[i - NUM_DC_CHANNEL] = 4'hf;
-
-            rf_axil_write(i - NUM_DC_CHANNEL);
-
-            $display("dc%0d axil write finished", i);
-
-        end
-        else begin
-
-            $display("launch"); 
-
-            w_lch_awaddr = addr[$clog2(LCH_TOTAL_REGS*4)-1:0];
-            w_lch_wdata = data;
-            w_lch_wstrb = 4'hf;
-
-            lch_axil_write;
-
-            $display("launch axil write finished");
-
-        end
-
-    endtask
-
-    // clocks
     initial begin
         w_clk = 1'b0;
-        forever #2 w_clk = !w_clk;
+        forever #5 w_clk = !w_clk;
     end
 
     initial begin
-        w_rf_dac_clk = 1'b1;
-        forever #0.25 w_rf_dac_clk = !w_rf_dac_clk;
-    end
-
-    // reset
-    initial begin
-
-        w_dc_awvalid_bus = 'h0;
-        w_dc_wvalid_bus = 'h0;
-        w_dc_bready_bus = 'h0;
-
-        w_rf_awvalid_bus = 'h0;
-        w_rf_wvalid_bus = 'h0;
-        w_rf_bready_bus = 'h0;
-
-        w_lch_awvalid = 'h0;
-        w_lch_wvalid = 'h0;
-        w_lch_bready = 'h0;
-
         w_rst = 1'b1;
         @(negedge w_clk);
         w_rst = 1'b0;
-
     end
 
-    // tracker
+    /************
+    * uart tasks
+    *************/
 
-    logic [NUM_DC_CHANNEL-1:0] dc_armed;
-    logic [NUM_RF_CHANNEL-1:0] rf_armed;
+    localparam bit_duration = 1085;
+    task pc_tsmt(input logic [7:0] data);
+        // start bit = 0
+        w_rx = 1'b0;
+        $display("time = %0t ns, tsmt start", $time);
+        #bit_duration;
 
-    int all_empty;
-
-    initial begin
-
-        dc_armed = 'h0;
-        rf_armed = 'h0;
-        all_empty = 1;
-
-        forever begin
-
-            @(negedge w_clk);
-
-            for (int i = 0; i < NUM_DC_CHANNEL; i++) begin
-
-                if (!dc_armed[i] && w_dc_armed_bus[i])
-                    $display("At %0.3f: DC %0d armed", $realtime, i);
-                else if (dc_armed[i] && !w_dc_armed_bus[i])
-                    $display("At %0.3f: DC %0d started", $realtime, i);
-
-                dc_armed[i] = w_dc_armed_bus[i];
-
-            end
-
-            for (int i = 0; i < NUM_RF_CHANNEL; i++) begin
-
-                if (!rf_armed[i] && w_rf_armed_bus[i])
-                    $display("At %0.3f: RF %0d armed", $realtime, i);
-                else if (rf_armed[i] && !w_rf_armed_bus[i])
-                    $display("At %0.3f: RF %0d started", $realtime, i);
-
-                rf_armed[i] = w_rf_armed_bus[i];
-
-            end
-
-            if (LCH.w_all_ready) begin
-                $display("At %0.3f: LAUNCH sees all ready", $realtime);
-            end
-
-            if (all_empty && !(w_dc_empty_bus == {(NUM_DC_CHANNEL){1'b1}} && 
-                w_rf_empty_bus == {(NUM_RF_CHANNEL){1'b1}})) begin
-                $display("At %0.3f: not all empty", $realtime);
-                all_empty = 0;
-            end
-            else if (!all_empty && (w_dc_empty_bus == {(NUM_DC_CHANNEL){1'b1}} && 
-                w_rf_empty_bus == {(NUM_RF_CHANNEL){1'b1}})) begin
-                $display("At %0.3f: all empty", $realtime);
-                all_empty = 1;
-            end
-
+        // data bits
+        for (int i = 0; i < 8; i++) begin
+            w_rx = data[i];
+            $display("time = %0t ns, rx = %0b", $time, w_rx);
+            #bit_duration;
         end
-    end
 
-    // file interface
-    // int fd, fd_writer;
-    // string line;
-    // string fifo_in;
-    //
-    // logic [31:0] addr, data;
-    // longint unsigned t;
-    //
-    // initial begin
-    //
-    //     $value$plusargs("FIFO_IN=%s", fifo_in);
-    //
-    //     fd_writer = $fopen(fifo_in, "w");
-    //     fd = $fopen(fifo_in, "r");
-    //     if (fd == 0) 
-    //         $fatal(1, "Failed to open %s", fifo_in);
-    //
-    //     $display("Simulator ready");
-    //
-    //     forever begin
-    //
-    //         if (!$feof(fd) && $fgets(line, fd)) begin
-    //
-    //             if ($sscanf(line, "0x%8h 0x%8h", addr, data) == 2) begin
-    //
-    //                 $display("RX addr=%08h data=%08h", addr, data);
-    //
-    //                 axil_bus_write(addr, data);
-    //                 t = $urandom_range(0, 50);
-    //                 $display("Advance %0d cycles", t / 4);
-    //                 repeat($urandom_range(0, 10)) @(negedge w_clk);
-    //
-    //             end
-    //             else if ($sscanf(line, "run %d", t)) begin
-    //
-    //                 $display("Advance %0d cycles", t / 4);
-    //                 repeat(t / 4) @(negedge w_clk);
-    //
-    //             end
-    //             else begin
-    //                 $fatal(1, "Bad line: %s", line);
-    //             end
-    //
-    //         end 
-    //         else begin
-    //             // $display("fgets failed");
-    //             // $fclose(fd);
-    //             // $display("fclose returned");
-    //             // fd = $fopen(fifo_in, "r");
-    //             // $display("fopen returned");
-    //             // if (fd == 0) $fatal(1, "reopen failed");
-    //         end
-    //
-    //     end
-    //
-    // end
+        // end bit = 1
+        w_rx = 1'b1;
+        $display("time = %0t ns, rx = 1", $time);
+        #bit_duration;
+        $display("time = %0t ns, tsmt done", $time);
+    endtask
 
-    logic [31:0] addr, data;
+    logic [7:0] pc_received [$];
+    logic [7:0] rx_data;
+
+    task pc_recv;
+
+        // start bit == 0
+        @(negedge w_tx);
+        $display("time = %0t ns, w_tx negedge", $time);
+        #(bit_duration / 2);
+        assert (w_tx == 1'b0)
+        else $fatal(1, "At %0.3f ns: o_tx didn't hold start bit as 0", $realtime);
+
+        // data bits
+        for (int i = 0; i < 8; i++) begin
+            #bit_duration;
+            rx_data[i] = w_tx;
+        end
+
+        // stop bit == 1
+        #bit_duration;
+        assert (w_tx == 1'b1)
+        else $fatal(1, "At %0.3f ns: o_tx didn't hold stop bit as 1", $realtime);
+
+        pc_received.push_back(rx_data);
+        $display("received 0x%0h", rx_data);
+
+    endtask
+
+    /******************
+    * socket interface
+    ******************/
+
+    logic [7:0] tx_data;
     longint unsigned t;
     int rc;
     localparam LINE_MAX = 512;
     byte unsigned line_buf[LINE_MAX];
     string line;
+    string trig_toks[$];
 
     function automatic string bytes2string(input byte unsigned b[]);
         string s = "";
@@ -706,6 +209,55 @@ module simulator;
         return s;
     endfunction
 
+    // split a line on spaces/tabs/CR/LF
+    function automatic void split_line(input string s, ref string toks[$]);
+        string cur = "";
+        toks.delete();
+        for (int i = 0; i < s.len(); i++) begin
+            if (s[i] == " " || s[i] == "\t" || s[i] == "\n" || s[i] == "\r") begin
+                if (cur.len() > 0) toks.push_back(cur);
+                cur = "";
+            end
+            else cur = {cur, s[i]};
+        end
+        if (cur.len() > 0) toks.push_back(cur);
+    endfunction
+
+    // trigger commands
+    // trig <t1> [<t2> ...] [w=<ns>] schedule pulses at now+t1, now+t2, ...; width w (default 100 ns)
+    // trig level <0|1> hold the trigger at a static level now
+    longint unsigned trig_width = 100;
+
+    task automatic handle_trig(input string toks[$]);
+        longint unsigned times[$];
+        longint unsigned pw = trig_width;
+        if (toks.size() >= 3 && toks[1] == "level") begin
+            w_trigger = (toks[2].atoi() != 0);
+            $display("time = %0t ns, trigger level = %0b", $time, w_trigger);
+            return;
+        end
+        for (int k = 1; k < toks.size(); k++) begin
+            if (toks[k].len() > 2 && toks[k].substr(0, 1) == "w=")
+                pw = toks[k].substr(2, toks[k].len() - 1).atoi();
+            else
+                times.push_back(toks[k].atoi());
+        end
+        foreach (times[k]) begin
+            automatic longint unsigned dt = times[k];
+            automatic longint unsigned w  = pw;
+            $display("time = %0t ns, trigger scheduled at %0t ns (width %0d ns)", $time, $time + dt, w);
+            fork
+                begin
+                    #(dt);
+                    w_trigger = 1'b1;
+                    $display("time = %0t ns, trigger high", $time);
+                    #(w);
+                    w_trigger = 1'b0;
+                end
+            join_none
+        end
+    endtask
+
     task wait_client;
         $display("Waiting for command connection...");
         forever begin
@@ -714,6 +266,18 @@ module simulator;
         end
         $display("Client connected");
     endtask
+
+    initial begin
+        logic [31:0] w_read_val;
+        string read_str;
+        forever begin
+            pc_recv; pc_recv; pc_recv; pc_recv;
+            w_read_val = {pc_received[$-3], pc_received[$-2], pc_received[$-1], pc_received[$]};
+            $display("read: 0x%08x", w_read_val);
+            read_str = $sformatf("0x%08x", w_read_val);
+            rc = cmd_send_line(read_str);
+        end
+    end
 
     initial begin
         rc = cmd_open("/tmp/tb_cmd.sock");
@@ -727,13 +291,17 @@ module simulator;
 
             if (rc == 1) begin
                 line = bytes2string(line_buf);
-                $display("RX: %s", line);
+                $display("tx_data: %s", line);
 
-                if ($sscanf(line, "0x%8h 0x%8h", addr, data) == 2) begin
-                    axil_bus_write(addr, data);
+                if ($sscanf(line, "0x%4h", tx_data) == 1) begin
+                    pc_tsmt(tx_data);
                 end
                 else if ($sscanf(line, "run %d", t) == 1) begin
-                    repeat (t/4) @(negedge w_clk);
+                    repeat (t/10) @(negedge w_clk);
+                end
+                else if (line.len() >= 4 && line.substr(0, 3) == "trig") begin
+                    split_line(line, trig_toks);
+                    handle_trig(trig_toks);
                 end
                 else begin
                     $display("Unknown command: %s", line);

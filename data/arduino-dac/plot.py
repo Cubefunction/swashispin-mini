@@ -64,19 +64,18 @@ for ch in range(1, 25):
     for v in [0, 5, 9]:
         file_path = f"mfli/ch{ch}-{v}V-1000gain.txt"
         freq, psd = parse_mfli(file_path)
-        plt.plot(freq, psd, label=f"ch{ch}, {v}V")
+        plt.plot(freq, psd / 1000 * 1e9, label=f"ch{ch}, {v}V")
 
     file_path = f"mfli/noise-floor.txt"
     freq, psd = parse_mfli(file_path)
-    plt.plot(freq, psd, label=f"open")
+    plt.plot(freq, psd / 1000 * 1e9, label=f"open")
 
-    plt.yscale('log')
+    plt.ylim(0, 500)
     plt.xlabel("Frequency (Hz)")
-    plt.ylabel("Spectral Density (V/√Hz)")
-    plt.title("Noise Spectrum (log scale)")
+    plt.ylabel("Spectral Density (nV/√Hz)")
+    plt.title("Noise Spectrum")
     plt.legend(loc="upper right")
-    # plt.show()
-
     plt.savefig(f"plots/mfli-ch{ch}-1000gain.png", dpi=300, bbox_inches="tight")
+    plt.show()
     plt.close()
 

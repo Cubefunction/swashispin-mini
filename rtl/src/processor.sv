@@ -171,6 +171,16 @@ module processor
             r_trigger_ff2 <= r_trigger_ff1;
         end
     end
+    
+    logic w_trigger_posedge;
+
+     edge_detector TRIG_EDGE (
+         .i_clk(i_clk),
+         .i_rst(i_rst),
+         .i_signal(r_trigger_ff2),
+         .o_posedge(w_trigger_posedge),
+         .o_negedge()
+     );
 
     logic [LCH_ITER_WIDTH-1:0] w_lch_iters;
 
@@ -184,7 +194,7 @@ module processor
 
         .i_dc_armed(w_dc_armed_bus),
 
-        .i_trigger(r_trigger_ff2),
+        .i_trigger(w_trigger_posedge),
 
         .o_iters(w_lch_iters),
 

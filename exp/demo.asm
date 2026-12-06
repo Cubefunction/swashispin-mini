@@ -1,4 +1,4 @@
-.program dc0
+.program dc8
 .repeat 5
     lvl v=0.0000 t=1us (arm)
     lvl v=0.1227 t=1us
@@ -513,7 +513,7 @@
     lvl v=-0.2454 t=1us
     lvl v=-0.1227 t=1us
 
-.program dc1
+.program dc9
 .repeat 5
     lvl v=-0.0000 t=1us (arm)
     lvl v=-0.1227 t=1us
@@ -1028,7 +1028,7 @@
     lvl v=0.2454 t=1us
     lvl v=0.1227 t=1us
 
-.program dc2
+.program dc10
 .repeat 5
     lvl v=0.0610 t=1us (arm)
     lvl v=0.0634 t=1us
@@ -1543,7 +1543,7 @@
     lvl v=0.0634 t=1us
     lvl v=0.0610 t=1us
 
-.program dc3
+.program dc11
 .repeat 5
     lvl v=-0.0610 t=1us (arm)
     lvl v=-0.0634 t=1us 
@@ -2058,5 +2058,5 @@
     lvl v=-0.0634 t=1us 
     lvl v=-0.0610 t=1us 
 
-.launch dc0 dc1 dc2 dc3
+.launch dc8 dc9 dc10 dc11
 
